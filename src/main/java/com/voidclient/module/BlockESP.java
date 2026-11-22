@@ -41,20 +41,21 @@ import java.util.function.Predicate;
  *  - สแกนลง buffer ใหม่ แล้วค่อยสลับ (ไม่กระพริบ), รีสแกนทุก ~2 วินาที
  *  - จำกัดจำนวนที่เก็บ/วาด (MAX_STORE / MAX_DRAW) เลือกอันที่ใกล้ที่สุดก่อน
  *
+ * Line Width: ความหนาเส้นเป็น "พิกเซลหน้าจอ" (0.5 - 5.0) คำนวณจากความสูงเฟรมบัฟเฟอร์ + FOV
+ * Auto Color: สีต่อบล็อกอัตโนมัติ (คีย์เวิร์ดแร่ -> MapColor -> hash ของชื่อ)
+ *
  * Config: บล็อกที่เลือกเก็บใน config/voidclient_blockesp.txt (บรรทัดละ 1 id)
- *         ส่วนสี/ระยะ/ความหนาเส้น/Tracer เก็บใน state ของโมดูลตามปกติ
+ *         ส่วนสี/ระยะ/ความหนาเส้น/Tracer/Auto Color เก็บใน state ของโมดูลตามปกติ
  */
 public final class BlockESP extends Module {
 
     /**
      * @param id    เช่น minecraft:oak_log
      * @param name  ชื่อแสดงผล เช่น Oak Log
-     * @param key   ข้อความสำหรับค้นหา (lowercase, ':' และ '_' ถูกแทนด้วยช่องว่าง) รวม id + ชื่อ
-     * @param path  ส่วน path ของ id (lowercase, '_' ถูกแทนด้วยช่องว่าง) ใช้จัดอันดับผลค้นหา
-     * @param lname ชื่อแสดงผล lowercase
+     * @param key   ข้อความสำหรับค้นหา: " id name " (lowercase, ':' และ '_' เป็นช่องว่าง, มีช่องว่างหัวท้าย)
      * @param stack ไอเทมของบล็อก (null ถ้าบล็อกไม่มีไอเทม)
      */
-    public record BlockInfo(String id, String name, String key, String path, String lname, ItemStack stack) {}
+    public record BlockInfo(String id, String name, String key, ItemStack stack) {}
 
     private static final int MAX_STORE = 6000;
     private static final int MAX_DRAW = 800;
@@ -62,6 +63,7 @@ public final class BlockESP extends Module {
     private static final long BUDGET_NS = 1_200_000L;
     private static final int RESCAN_TICKS = 40;
     private static final int REBUILD_TICKS = 5;
+    private static final int FALLBACK_RGB = 0xB34DFF;
 
     private static BlockESP INSTANCE;
     private static boolean hooked;
@@ -70,6 +72,7 @@ public final class BlockESP extends Module {
     private final Path file = FabricLoader.getInstance().getConfigDir().resolve("voidclient_blockesp.txt");
     private final LinkedHashSet<String> ids = new LinkedHashSet<>();
     private Set<Block> blocks = Set.of();
+    private Map<Block, Integer> colors = Map.of();
 
     // scan state
     private Long2ObjectOpenHashMap<long[]> results = new Long2ObjectOpenHashMap<>();
@@ -84,7 +87,9 @@ public final class BlockESP extends Module {
     // draw list (rebuilt every few ticks)
     private final long[] candBuf = new long[MAX_STORE + 16];
     private final int[] d2Buf = new int[MAX_STORE + 16];
+    private final int[] candCol = new int[MAX_STORE + 16];
     private final long[] draw = new long[MAX_DRAW];
+    private final int[] drawCol = new int[MAX_DRAW];
     private int drawN;
 
     private int renderErrors;
@@ -97,7 +102,7 @@ public final class BlockESP extends Module {
              new Setting("g", "Green", 0f, 1f, 0.30f),
              new Setting("b", "Blue", 0f, 1f, 1.00f),
              new Setting("a", "Alpha", 0f, 1f, 0.25f),
-             new Setting("lw", "Line Width", 1f, 5f, 2f));
+             new Setting("lw", "Line Width", 0.5f, 5f, 1.5f));
         INSTANCE = this;
         loadBlocks();
         if (!hooked) {
@@ -122,8 +127,8 @@ public final class BlockESP extends Module {
                 if (path.equals("air") || path.equals("cave_air") || path.equals("void_air")) continue;
                 String name = b.getName().getString();
                 String idStr = id.toString();
-                String key = (idStr.replace(':', ' ').replace('_', ' ') + " " + name).toLowerCase(Locale.ROOT);
-                String spaced = path.replace('_', ' ').toLowerCase(Locale.ROOT);
+                String norm = (idStr + " " + name).toLowerCase(Locale.ROOT).replace(':', ' ').replace('_', ' ');
+                String key = " " + norm + " ";
 
                 // ไอเทมของบล็อก (บางบล็อก เช่น น้ำ/ลาวา/พอร์ทัล ไม่มีไอเทม -> null)
                 ItemStack stack = null;
@@ -137,7 +142,7 @@ public final class BlockESP extends Module {
                     stack = null;
                 }
 
-                l.add(new BlockInfo(idStr, name, key, spaced, name.toLowerCase(Locale.ROOT), stack));
+                l.add(new BlockInfo(idStr, name, key, stack));
             }
             l.sort(Comparator.comparing(BlockInfo::id));
             CATALOG = l;
@@ -160,12 +165,15 @@ public final class BlockESP extends Module {
 
     public boolean tracerOn() { return val("tracer", 1f) >= 0.5f; }
 
+    /** Auto Color: ค่าเริ่มต้น ON */
+    public boolean autoColorOn() { return val("auto", 1f) >= 0.5f; }
+
     private int range() { return Math.max(8, Math.min(128, Math.round(val("range", 64f)))); }
 
-    /** ความหนาเส้น 1.0 - 5.0 */
+    /** ความหนาเส้นเป็นพิกเซล 0.5 - 5.0 */
     private float lineWidth() {
-        float v = val("lw", 2f);
-        return v < 1f ? 1f : Math.min(v, 5f);
+        float v = val("lw", 1.5f);
+        return v < 0.5f ? 0.5f : Math.min(v, 5f);
     }
 
     private void applySelection() {
@@ -176,11 +184,17 @@ public final class BlockESP extends Module {
 
     private void resolve() {
         Set<Block> s = new HashSet<>();
+        Map<Block, Integer> cm = new HashMap<>();
         for (String id : ids) {
             Identifier i = Identifier.tryParse(id);
-            if (i != null && Registries.BLOCK.containsId(i)) s.add(Registries.BLOCK.get(i));
+            if (i != null && Registries.BLOCK.containsId(i)) {
+                Block b = Registries.BLOCK.get(i);
+                s.add(b);
+                cm.put(b, autoColor(b));
+            }
         }
         blocks = s;
+        colors = cm;
     }
 
     private void loadBlocks() {
@@ -203,6 +217,78 @@ public final class BlockESP extends Module {
         } catch (IOException e) {
             System.err.println("[VOID] BlockESP save failed: " + e);
         }
+    }
+
+    // =====================================================================
+    //  auto color
+    // =====================================================================
+
+    /** คีย์เวิร์ดในชื่อบล็อก -> สีประจำแร่ (แร่ส่วนใหญ่มี MapColor เป็นสีหินเทาเหมือนกัน จึงแยกด้วยชื่อก่อน) */
+    private static final String[] KW = {
+            "diamond", "emerald", "gold", "iron", "coal", "lapis", "redstone", "copper",
+            "quartz", "debris", "netherite", "amethyst", "glowstone", "obsidian", "spawner"
+    };
+    private static final int[] KW_RGB = {
+            0x33F0E0, 0x17DD62, 0xFFD633, 0xFFB890, 0xA8A8A8, 0x2D5BFF, 0xFF2A2A, 0xFF7F3F,
+            0xF2EBDD, 0xC86432, 0x8A6E6E, 0xB36BFF, 0xFFE08A, 0x7A3CE0, 0x3399FF
+    };
+
+    /** สีอัตโนมัติของบล็อก (RGB 24 บิต ไม่เป็นสีดำ) */
+    private static int autoColor(Block b) {
+        String p = Registries.BLOCK.getId(b).getPath();
+        for (int i = 0; i < KW.length; i++) {
+            if (p.contains(KW[i])) return KW_RGB[i];
+        }
+        int rgb = 0;
+        try {
+            rgb = b.getDefaultMapColor().color & 0xFFFFFF;
+        } catch (Throwable ignored) {
+            rgb = 0;
+        }
+        if (rgb != 0) {
+            float[] hsv = toHsv(rgb);
+            if (hsv[1] >= 0.25f) return hsv(hsv[0], hsv[1], Math.max(hsv[2], 0.70f));
+        }
+        // ไม่มีสีแผนที่ / ดำ / เทา -> สร้างสีจากชื่อ
+        int h = p.hashCode();
+        h ^= (h >>> 16);
+        h *= 0x45d9f3b;
+        h ^= (h >>> 16);
+        float hue = ((h & 0x7FFFFFFF) % 360) / 360f;
+        return hsv(hue, 0.75f, 1.0f);
+    }
+
+    private static float[] toHsv(int rgb) {
+        float r = ((rgb >> 16) & 0xFF) / 255f, g = ((rgb >> 8) & 0xFF) / 255f, b = (rgb & 0xFF) / 255f;
+        float max = Math.max(r, Math.max(g, b)), min = Math.min(r, Math.min(g, b));
+        float d = max - min;
+        float h;
+        if (d < 1e-6f) h = 0f;
+        else if (max == r) h = ((g - b) / d) % 6f;
+        else if (max == g) h = (b - r) / d + 2f;
+        else h = (r - g) / d + 4f;
+        h /= 6f;
+        if (h < 0f) h += 1f;
+        float s = max < 1e-6f ? 0f : d / max;
+        return new float[]{h, s, max};
+    }
+
+    private static int hsv(float h, float s, float v) {
+        h = h - (float) Math.floor(h);
+        float c = v * s;
+        float hh = h * 6f;
+        float x = c * (1f - Math.abs(hh % 2f - 1f));
+        float m = v - c;
+        float r, g, b;
+        switch ((int) hh % 6) {
+            case 0 -> { r = c; g = x; b = 0; }
+            case 1 -> { r = x; g = c; b = 0; }
+            case 2 -> { r = 0; g = c; b = x; }
+            case 3 -> { r = 0; g = x; b = c; }
+            case 4 -> { r = x; g = 0; b = c; }
+            default -> { r = c; g = 0; b = x; }
+        }
+        return (Math.round((r + m) * 255f) << 16) | (Math.round((g + m) * 255f) << 8) | Math.round((b + m) * 255f);
     }
 
     // =====================================================================
@@ -321,11 +407,12 @@ public final class BlockESP extends Module {
     }
 
     // =====================================================================
-    //  draw list: range filter + validate block still there + nearest N
+    //  draw list: range filter + validate block still there + nearest N (+ color per block)
     // =====================================================================
 
     private void rebuildDrawList(MinecraftClient mc, Set<Block> set) {
         ClientWorld w = mc.world;
+        Map<Block, Integer> cmap = colors;
         double px = mc.player.getX(), py = mc.player.getY(), pz = mc.player.getZ();
         int range = range();
         double r2 = (double) range * range;
@@ -340,8 +427,11 @@ public final class BlockESP extends Module {
                 double d2 = dx * dx + dy * dy + dz * dz;
                 if (d2 > r2) continue;
                 mp.set(x, y, z);
-                if (!set.contains(w.getBlockState(mp).getBlock())) continue;
+                Block bl = w.getBlockState(mp).getBlock();
+                if (!set.contains(bl)) continue;
+                Integer c = cmap.get(bl);
                 candBuf[n] = packed;
+                candCol[n] = c == null ? FALLBACK_RGB : c;
                 d2Buf[n] = (int) d2;
                 n++;
             }
@@ -349,6 +439,7 @@ public final class BlockESP extends Module {
 
         if (n <= MAX_DRAW) {
             System.arraycopy(candBuf, 0, draw, 0, n);
+            System.arraycopy(candCol, 0, drawCol, 0, n);
             drawN = n;
             return;
         }
@@ -357,7 +448,11 @@ public final class BlockESP extends Module {
         int th = tmp[MAX_DRAW - 1];
         int out = 0;
         for (int i = 0; i < n && out < MAX_DRAW; i++) {
-            if (d2Buf[i] <= th) draw[out++] = candBuf[i];
+            if (d2Buf[i] <= th) {
+                draw[out] = candBuf[i];
+                drawCol[out] = candCol[i];
+                out++;
+            }
         }
         drawN = out;
     }
@@ -392,8 +487,16 @@ public final class BlockESP extends Module {
         float r = val("r", 0.70f), g = val("g", 0.30f), b = val("b", 1.00f), a = val("a", 0.25f);
         float lw = lineWidth();
         boolean tracer = tracerOn();
-        int fillCol = argb(r, g, b, a);
-        int lineCol = argb(r, g, b, 0.90f);
+        boolean auto = autoColorOn();
+        int manualRgb = (Math.round(clamp(r) * 255) << 16) | (Math.round(clamp(g) * 255) << 8) | Math.round(clamp(b) * 255);
+
+        // ความหนาเส้นเป็นพิกเซลหน้าจอ: ขนาดโลกต่อ 1 พิกเซล ที่ระยะ d = d * 2*tan(fov/2) / ความสูงหน้าจอ
+        float fov = 70f;
+        try { fov = mc.options.getFov().getValue(); } catch (Throwable ignored) { }
+        float fbH = 1080f;
+        try { fbH = Math.max(1, mc.getWindow().getFramebufferHeight()); } catch (Throwable ignored) { }
+        float pxWorld = (float) (2.0 * Math.tan(Math.toRadians(fov) * 0.5) / fbH);
+        float kLine = lw * 0.5f * pxWorld; // half-width ต่อระยะ 1 บล็อก
 
         // ทุกอย่างวาดเป็น quad ใน layer เดียว (ไม่พึ่ง VertexRendering / lines layer ที่เปลี่ยนใน 1.21.11)
         VertexConsumer vc = vcp.getBuffer(quadLayer());
@@ -405,15 +508,16 @@ public final class BlockESP extends Module {
         int tracers = 0;
         for (int i = 0; i < drawN; i++) {
             long p = draw[i];
+            int rgb = auto ? drawCol[i] : manualRgb;
+            int fillCol = argb(rgb, a);
+            int lineCol = argb(rgb, 0.90f);
+
             float x0 = (float) (BlockPos.unpackLongX(p) - cam.x) - e;
             float y0 = (float) (BlockPos.unpackLongY(p) - cam.y) - e;
             float z0 = (float) (BlockPos.unpackLongZ(p) - cam.z) - e;
             float x1 = x0 + 1 + 2 * e, y1 = y0 + 1 + 2 * e, z1 = z0 + 1 + 2 * e;
 
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, cz = (z0 + z1) * 0.5f;
-            float dist = (float) Math.sqrt(cx * cx + cy * cy + cz * cz);
-            // ครึ่งหนึ่งของความหนาเส้น: lw = 2.0 เท่ากับค่าเดิมของโค้ดก่อนหน้า (0.012 + 0.0022*dist)
-            float hw = (0.006f + 0.0011f * dist) * lw;
 
             if (a > 0.005f) {
                 // down, up, north, south, west, east (CCW เมื่อมองจากข้างนอก)
@@ -425,29 +529,30 @@ public final class BlockESP extends Module {
                 quad(vc, m, fillCol, x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1);
             }
 
-            // outline: 12 edges เป็น ribbon หันเข้าหากล้อง
+            // outline: 12 edges เป็น ribbon หันเข้าหากล้อง (ความหนาคิดจากระยะของแต่ละเส้น)
             for (int yi = 0; yi < 2; yi++) {
                 float yy = yi == 0 ? y0 : y1;
                 for (int zi = 0; zi < 2; zi++) {
                     float zz = zi == 0 ? z0 : z1;
-                    ribbon(vc, m, lineCol, x0, yy, zz, x1, yy, zz, hw);
+                    edge(vc, m, lineCol, x0, yy, zz, x1, yy, zz, kLine);
                 }
             }
             for (int xi = 0; xi < 2; xi++) {
                 float xx = xi == 0 ? x0 : x1;
                 for (int zi = 0; zi < 2; zi++) {
                     float zz = zi == 0 ? z0 : z1;
-                    ribbon(vc, m, lineCol, xx, y0, zz, xx, y1, zz, hw);
+                    edge(vc, m, lineCol, xx, y0, zz, xx, y1, zz, kLine);
                 }
                 for (int yi = 0; yi < 2; yi++) {
                     float yy = yi == 0 ? y0 : y1;
-                    ribbon(vc, m, lineCol, xx, yy, z0, xx, yy, z1, hw);
+                    edge(vc, m, lineCol, xx, yy, z0, xx, yy, z1, kLine);
                 }
             }
 
             if (tracer && tracers < MAX_TRACERS) {
                 tracers++;
-                ribbon(vc, m, lineCol, ox, oy, oz, cx, cy, cz, hw);
+                float dist = (float) Math.sqrt(cx * cx + cy * cy + cz * cz);
+                ribbon(vc, m, lineCol, ox, oy, oz, cx, cy, cz, kLine * Math.max(0.5f, dist));
             }
         }
     }
@@ -457,9 +562,8 @@ public final class BlockESP extends Module {
         return RenderLayers.debugQuads();
     }
 
-    private static int argb(float r, float g, float b, float a) {
-        return (Math.round(clamp(a) * 255) << 24) | (Math.round(clamp(r) * 255) << 16)
-                | (Math.round(clamp(g) * 255) << 8) | Math.round(clamp(b) * 255);
+    private static int argb(int rgb, float a) {
+        return (Math.round(clamp(a) * 255) << 24) | (rgb & 0xFFFFFF);
     }
 
     private static float clamp(float v) { return v < 0f ? 0f : Math.min(v, 1f); }
@@ -477,6 +581,14 @@ public final class BlockESP extends Module {
         vert(vc, m, col, dx, dy, dz);
     }
 
+    /** เส้นขอบ: half-width = kLine * ระยะจากกล้องถึงกึ่งกลางเส้น (ได้ความหนาเป็นพิกเซลคงที่) */
+    private static void edge(VertexConsumer vc, Matrix4f m, int col,
+                             float ax, float ay, float az, float bx, float by, float bz, float kLine) {
+        float mx = (ax + bx) * 0.5f, my = (ay + by) * 0.5f, mz = (az + bz) * 0.5f;
+        float md = (float) Math.sqrt(mx * mx + my * my + mz * mz);
+        ribbon(vc, m, col, ax, ay, az, bx, by, bz, kLine * Math.max(0.5f, md));
+    }
+
     /** เส้นหนา hw*2 หันเข้าหากล้อง (กล้องอยู่ที่ origin ในพิกัดนี้) */
     private static void ribbon(VertexConsumer vc, Matrix4f m, int col,
                                float ax, float ay, float az, float bx, float by, float bz, float hw) {
@@ -484,7 +596,7 @@ public final class BlockESP extends Module {
         float mx = (ax + bx) * 0.5f, my = (ay + by) * 0.5f, mz = (az + bz) * 0.5f;
         float sx = dy * mz - dz * my, sy = dz * mx - dx * mz, sz = dx * my - dy * mx; // d x mid
         float len = (float) Math.sqrt(sx * sx + sy * sy + sz * sz);
-        if (len < 1e-6f) return;
+        if (len < 1e-5f) return;
         float k = hw / len;
         sx *= k; sy *= k; sz *= k;
         vert(vc, m, col, ax + sx, ay + sy, az + sz);
