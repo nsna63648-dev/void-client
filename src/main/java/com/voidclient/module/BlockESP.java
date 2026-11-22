@@ -33,6 +33,8 @@ import net.minecraft.world.chunk.WorldChunk;
 import org.joml.Matrix4f;
 
 import java.io.IOException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -50,6 +52,7 @@ import java.util.function.Predicate;
  *
  * Rendering:
  *  - ใช้ RenderPipeline ของตัวเองแบบ NO_DEPTH_TEST => ทะลุกำแพง/พื้นดิน
+ *    (RenderLayer.of เป็น package-private จึงเรียกผ่าน Reflection โดยค้นหาจากชนิดพารามิเตอร์ ไม่ผูกกับชื่อเมธอด)
  *  - เส้นทุกเส้นเป็นริบบอนหันเข้าหากล้อง ความกว้างคิดเป็น "พิกเซลหน้าจอ" แยกที่ปลายแต่ละด้าน
  *    (เส้น Tracer ยาวจึงไม่หนาตอนใกล้ตัว)
  *
@@ -581,8 +584,9 @@ public final class BlockESP extends Module {
     }
 
     /**
-     * จุดเดียวที่ผูกกับ API ของ 1.21.11: layer แบบ QUADS + POSITION_COLOR + โปร่งแสง + ปิด Depth Test (ทะลุกำแพง)
-     * ถ้า Build ไม่ผ่านตรงนี้ ให้เปลี่ยนเนื้อหาทั้งเมธอดเป็น: return RenderLayers.debugQuads();
+     * layer แบบ QUADS + POSITION_COLOR + โปร่งแสง + ปิด Depth Test (ทะลุกำแพง)
+     * RenderLayer.of(String, RenderSetup) เป็น package-private จึงเรียกผ่าน Reflection
+     * ถ้าล้มเหลวจะถอยไปใช้ RenderLayers.debugQuads() (มองทะลุกำแพงไม่ได้) และพิมพ์ error ลง log
      */
     private static RenderLayer quadLayer() {
         if (LAYER == null) {
@@ -595,13 +599,29 @@ public final class BlockESP extends Module {
                         .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
                         .withDepthWrite(false)
                         .build();
-                LAYER = RenderLayer.of("voidclient_block_esp", RenderSetup.builder(pipe).build());
+                LAYER = makeLayer("voidclient_block_esp", RenderSetup.builder(pipe).build());
             } catch (Throwable t) {
                 System.err.println("[VOID] BlockESP custom layer failed, falling back to debugQuads: " + t);
                 LAYER = RenderLayers.debugQuads();
             }
         }
         return LAYER;
+    }
+
+    /** หาเมธอด static (String, RenderSetup) -> RenderLayer ใน RenderLayer จากชนิดพารามิเตอร์ (ไม่พึ่งชื่อ จึงใช้ได้หลัง remap) */
+    private static RenderLayer makeLayer(String name, RenderSetup setup) throws Exception {
+        for (Method mt : RenderLayer.class.getDeclaredMethods()) {
+            Class<?>[] pt = mt.getParameterTypes();
+            if (Modifier.isStatic(mt.getModifiers())
+                    && pt.length == 2
+                    && pt[0] == String.class
+                    && pt[1] == RenderSetup.class
+                    && RenderLayer.class.isAssignableFrom(mt.getReturnType())) {
+                mt.setAccessible(true);
+                return (RenderLayer) mt.invoke(null, name, setup);
+            }
+        }
+        throw new NoSuchMethodException("RenderLayer.of(String, RenderSetup) not found");
     }
 
     private static int argb(int rgb, float a) {
