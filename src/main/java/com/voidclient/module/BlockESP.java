@@ -13,6 +13,9 @@ import net.minecraft.client.render.VertexConsumer;
 import net.minecraft.client.render.VertexConsumerProvider;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.client.world.ClientWorld;
+import net.minecraft.item.Item;
+import net.minecraft.item.ItemStack;
+import net.minecraft.item.Items;
 import net.minecraft.registry.Registries;
 import net.minecraft.util.Identifier;
 import net.minecraft.util.math.BlockPos;
@@ -39,11 +42,19 @@ import java.util.function.Predicate;
  *  - จำกัดจำนวนที่เก็บ/วาด (MAX_STORE / MAX_DRAW) เลือกอันที่ใกล้ที่สุดก่อน
  *
  * Config: บล็อกที่เลือกเก็บใน config/voidclient_blockesp.txt (บรรทัดละ 1 id)
- *         ส่วนสี/ระยะ/Tracer เก็บใน state ของโมดูลตามปกติ
+ *         ส่วนสี/ระยะ/ความหนาเส้น/Tracer เก็บใน state ของโมดูลตามปกติ
  */
 public final class BlockESP extends Module {
 
-    public record BlockInfo(String id, String name, String key) {}
+    /**
+     * @param id    เช่น minecraft:oak_log
+     * @param name  ชื่อแสดงผล เช่น Oak Log
+     * @param key   ข้อความสำหรับค้นหา (lowercase, ':' และ '_' ถูกแทนด้วยช่องว่าง) รวม id + ชื่อ
+     * @param path  ส่วน path ของ id (lowercase, '_' ถูกแทนด้วยช่องว่าง) ใช้จัดอันดับผลค้นหา
+     * @param lname ชื่อแสดงผล lowercase
+     * @param stack ไอเทมของบล็อก (null ถ้าบล็อกไม่มีไอเทม)
+     */
+    public record BlockInfo(String id, String name, String key, String path, String lname, ItemStack stack) {}
 
     private static final int MAX_STORE = 6000;
     private static final int MAX_DRAW = 800;
@@ -85,7 +96,8 @@ public final class BlockESP extends Module {
              new Setting("r", "Red", 0f, 1f, 0.70f),
              new Setting("g", "Green", 0f, 1f, 0.30f),
              new Setting("b", "Blue", 0f, 1f, 1.00f),
-             new Setting("a", "Alpha", 0f, 1f, 0.25f));
+             new Setting("a", "Alpha", 0f, 1f, 0.25f),
+             new Setting("lw", "Line Width", 1f, 5f, 2f));
         INSTANCE = this;
         loadBlocks();
         if (!hooked) {
@@ -109,7 +121,23 @@ public final class BlockESP extends Module {
                 String path = id.getPath();
                 if (path.equals("air") || path.equals("cave_air") || path.equals("void_air")) continue;
                 String name = b.getName().getString();
-                l.add(new BlockInfo(id.toString(), name, (id + " " + name).toLowerCase(Locale.ROOT)));
+                String idStr = id.toString();
+                String key = (idStr.replace(':', ' ').replace('_', ' ') + " " + name).toLowerCase(Locale.ROOT);
+                String spaced = path.replace('_', ' ').toLowerCase(Locale.ROOT);
+
+                // ไอเทมของบล็อก (บางบล็อก เช่น น้ำ/ลาวา/พอร์ทัล ไม่มีไอเทม -> null)
+                ItemStack stack = null;
+                try {
+                    Item item = b.asItem();
+                    if (item != null && item != Items.AIR) {
+                        ItemStack st = new ItemStack(item);
+                        if (!st.isEmpty()) stack = st;
+                    }
+                } catch (Throwable ignored) {
+                    stack = null;
+                }
+
+                l.add(new BlockInfo(idStr, name, key, spaced, name.toLowerCase(Locale.ROOT), stack));
             }
             l.sort(Comparator.comparing(BlockInfo::id));
             CATALOG = l;
@@ -133,6 +161,12 @@ public final class BlockESP extends Module {
     public boolean tracerOn() { return val("tracer", 1f) >= 0.5f; }
 
     private int range() { return Math.max(8, Math.min(128, Math.round(val("range", 64f)))); }
+
+    /** ความหนาเส้น 1.0 - 5.0 */
+    private float lineWidth() {
+        float v = val("lw", 2f);
+        return v < 1f ? 1f : Math.min(v, 5f);
+    }
 
     private void applySelection() {
         resolve();
@@ -356,6 +390,7 @@ public final class BlockESP extends Module {
         Matrix4f m = ms.peek().getPositionMatrix();
 
         float r = val("r", 0.70f), g = val("g", 0.30f), b = val("b", 1.00f), a = val("a", 0.25f);
+        float lw = lineWidth();
         boolean tracer = tracerOn();
         int fillCol = argb(r, g, b, a);
         int lineCol = argb(r, g, b, 0.90f);
@@ -377,7 +412,8 @@ public final class BlockESP extends Module {
 
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, cz = (z0 + z1) * 0.5f;
             float dist = (float) Math.sqrt(cx * cx + cy * cy + cz * cz);
-            float hw = 0.012f + 0.0022f * dist;
+            // ครึ่งหนึ่งของความหนาเส้น: lw = 2.0 เท่ากับค่าเดิมของโค้ดก่อนหน้า (0.012 + 0.0022*dist)
+            float hw = (0.006f + 0.0011f * dist) * lw;
 
             if (a > 0.005f) {
                 // down, up, north, south, west, east (CCW เมื่อมองจากข้างนอก)
