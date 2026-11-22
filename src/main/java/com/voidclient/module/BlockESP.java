@@ -1,5 +1,9 @@
 package com.voidclient.module;
 
+import com.mojang.blaze3d.pipeline.BlendFunction;
+import com.mojang.blaze3d.pipeline.RenderPipeline;
+import com.mojang.blaze3d.platform.DepthTestFunction;
+import com.mojang.blaze3d.vertex.VertexFormat;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
@@ -7,10 +11,13 @@ import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.block.Block;
 import net.minecraft.block.BlockState;
 import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gl.RenderPipelines;
 import net.minecraft.client.render.RenderLayer;
 import net.minecraft.client.render.RenderLayers;
+import net.minecraft.client.render.RenderSetup;
 import net.minecraft.client.render.VertexConsumer;
 import net.minecraft.client.render.VertexConsumerProvider;
+import net.minecraft.client.render.VertexFormats;
 import net.minecraft.client.util.math.MatrixStack;
 import net.minecraft.client.world.ClientWorld;
 import net.minecraft.item.Item;
@@ -33,7 +40,7 @@ import java.util.*;
 import java.util.function.Predicate;
 
 /**
- * BlockESP — วาดกรอบ 3D (fill + outline) และเส้น Tracer รอบบล็อกที่เลือก
+ * BlockESP — กรอบ 3D โปร่งแสง + เส้นขอบ + Tracer รอบบล็อกที่เลือก (มองทะลุกำแพง)
  *
  * Performance:
  *  - สแกนแบบแบ่งเวลา (time-sliced) ไม่เกิน ~1.2ms ต่อ tick, เรียงจาก chunk ใกล้ไปไกล
@@ -41,8 +48,10 @@ import java.util.function.Predicate;
  *  - สแกนลง buffer ใหม่ แล้วค่อยสลับ (ไม่กระพริบ), รีสแกนทุก ~2 วินาที
  *  - จำกัดจำนวนที่เก็บ/วาด (MAX_STORE / MAX_DRAW) เลือกอันที่ใกล้ที่สุดก่อน
  *
- * Line Width: ความหนาเส้นเป็น "พิกเซลหน้าจอ" (0.5 - 5.0) คำนวณจากความสูงเฟรมบัฟเฟอร์ + FOV
- * Auto Color: สีต่อบล็อกอัตโนมัติ (คีย์เวิร์ดแร่ -> MapColor -> hash ของชื่อ)
+ * Rendering:
+ *  - ใช้ RenderPipeline ของตัวเองแบบ NO_DEPTH_TEST => ทะลุกำแพง/พื้นดิน
+ *  - เส้นทุกเส้นเป็นริบบอนหันเข้าหากล้อง ความกว้างคิดเป็น "พิกเซลหน้าจอ" แยกที่ปลายแต่ละด้าน
+ *    (เส้น Tracer ยาวจึงไม่หนาตอนใกล้ตัว)
  *
  * Config: บล็อกที่เลือกเก็บใน config/voidclient_blockesp.txt (บรรทัดละ 1 id)
  *         ส่วนสี/ระยะ/ความหนาเส้น/Tracer/Auto Color เก็บใน state ของโมดูลตามปกติ
@@ -64,10 +73,12 @@ public final class BlockESP extends Module {
     private static final int RESCAN_TICKS = 40;
     private static final int REBUILD_TICKS = 5;
     private static final int FALLBACK_RGB = 0xB34DFF;
+    private static final float TRACER_START = 0.6f;
 
     private static BlockESP INSTANCE;
     private static boolean hooked;
     private static List<BlockInfo> CATALOG;
+    private static RenderLayer LAYER;
 
     private final Path file = FabricLoader.getInstance().getConfigDir().resolve("voidclient_blockesp.txt");
     private final LinkedHashSet<String> ids = new LinkedHashSet<>();
@@ -223,7 +234,7 @@ public final class BlockESP extends Module {
     //  auto color
     // =====================================================================
 
-    /** คีย์เวิร์ดในชื่อบล็อก -> สีประจำแร่ (แร่ส่วนใหญ่มี MapColor เป็นสีหินเทาเหมือนกัน จึงแยกด้วยชื่อก่อน) */
+    /** คีย์เวิร์ดแร่/วัสดุพิเศษ -> สี (แร่ส่วนใหญ่มี MapColor เป็นสีหินเทาเหมือนกัน จึงแยกด้วยชื่อก่อน) */
     private static final String[] KW = {
             "diamond", "emerald", "gold", "iron", "coal", "lapis", "redstone", "copper",
             "quartz", "debris", "netherite", "amethyst", "glowstone", "obsidian", "spawner"
@@ -233,11 +244,24 @@ public final class BlockESP extends Module {
             0xF2EBDD, 0xC86432, 0x8A6E6E, 0xB36BFF, 0xFFE08A, 0x7A3CE0, 0x3399FF
     };
 
+    /** สีย้อม (เตียง, shulker box, wool, concrete ฯลฯ) — light_* ต้องมาก่อน blue/gray */
+    private static final String[] DYE = {
+            "light_blue", "light_gray", "white", "orange", "magenta", "yellow", "lime", "pink",
+            "gray", "cyan", "purple", "blue", "brown", "green", "red", "black"
+    };
+    private static final int[] DYE_RGB = {
+            0x5AB4FF, 0xC8C8D0, 0xFFFFFF, 0xFF8A1F, 0xE04CE0, 0xFFE81F, 0x7CFF2A, 0xFF8FC0,
+            0x8C9098, 0x1FD0D0, 0xA040FF, 0x2D4BFF, 0xA0642D, 0x2ADC3C, 0xFF2D2D, 0x585868
+    };
+
     /** สีอัตโนมัติของบล็อก (RGB 24 บิต ไม่เป็นสีดำ) */
     private static int autoColor(Block b) {
         String p = Registries.BLOCK.getId(b).getPath();
         for (int i = 0; i < KW.length; i++) {
             if (p.contains(KW[i])) return KW_RGB[i];
+        }
+        for (int i = 0; i < DYE.length; i++) {
+            if (p.contains(DYE[i])) return DYE_RGB[i];
         }
         int rgb = 0;
         try {
@@ -496,13 +520,13 @@ public final class BlockESP extends Module {
         float fbH = 1080f;
         try { fbH = Math.max(1, mc.getWindow().getFramebufferHeight()); } catch (Throwable ignored) { }
         float pxWorld = (float) (2.0 * Math.tan(Math.toRadians(fov) * 0.5) / fbH);
-        float kLine = lw * 0.5f * pxWorld; // half-width ต่อระยะ 1 บล็อก
+        float kLine = lw * 0.5f * pxWorld; // half-width (หน่วยโลก) ต่อระยะ 1 บล็อกจากกล้อง
 
-        // ทุกอย่างวาดเป็น quad ใน layer เดียว (ไม่พึ่ง VertexRendering / lines layer ที่เปลี่ยนใน 1.21.11)
         VertexConsumer vc = vcp.getBuffer(quadLayer());
 
+        // จุดเริ่ม Tracer: กึ่งกลางหน้าจอ ข้างหน้ากล้องเล็กน้อย (พิกัดสัมพัทธ์กล้อง)
         Vec3d look = mc.player.getRotationVec(1f);
-        float ox = (float) look.x * 0.5f, oy = (float) look.y * 0.5f, oz = (float) look.z * 0.5f;
+        float ox = (float) look.x * TRACER_START, oy = (float) look.y * TRACER_START, oz = (float) look.z * TRACER_START;
 
         final float e = 0.002f;
         int tracers = 0;
@@ -510,7 +534,7 @@ public final class BlockESP extends Module {
             long p = draw[i];
             int rgb = auto ? drawCol[i] : manualRgb;
             int fillCol = argb(rgb, a);
-            int lineCol = argb(rgb, 0.90f);
+            int lineCol = argb(rgb, 0.95f);
 
             float x0 = (float) (BlockPos.unpackLongX(p) - cam.x) - e;
             float y0 = (float) (BlockPos.unpackLongY(p) - cam.y) - e;
@@ -520,7 +544,7 @@ public final class BlockESP extends Module {
             float cx = (x0 + x1) * 0.5f, cy = (y0 + y1) * 0.5f, cz = (z0 + z1) * 0.5f;
 
             if (a > 0.005f) {
-                // down, up, north, south, west, east (CCW เมื่อมองจากข้างนอก)
+                // down, up, north, south, west, east
                 quad(vc, m, fillCol, x0, y0, z1, x0, y0, z0, x1, y0, z0, x1, y0, z1);
                 quad(vc, m, fillCol, x0, y1, z0, x0, y1, z1, x1, y1, z1, x1, y1, z0);
                 quad(vc, m, fillCol, x1, y0, z0, x0, y0, z0, x0, y1, z0, x1, y1, z0);
@@ -529,37 +553,55 @@ public final class BlockESP extends Module {
                 quad(vc, m, fillCol, x1, y0, z1, x1, y0, z0, x1, y1, z0, x1, y1, z1);
             }
 
-            // outline: 12 edges เป็น ribbon หันเข้าหากล้อง (ความหนาคิดจากระยะของแต่ละเส้น)
+            // outline: 12 edges (ริบบอนบางหันเข้าหากล้อง)
             for (int yi = 0; yi < 2; yi++) {
                 float yy = yi == 0 ? y0 : y1;
                 for (int zi = 0; zi < 2; zi++) {
                     float zz = zi == 0 ? z0 : z1;
-                    edge(vc, m, lineCol, x0, yy, zz, x1, yy, zz, kLine);
+                    ribbon(vc, m, lineCol, x0, yy, zz, x1, yy, zz, kLine);
                 }
             }
             for (int xi = 0; xi < 2; xi++) {
                 float xx = xi == 0 ? x0 : x1;
                 for (int zi = 0; zi < 2; zi++) {
                     float zz = zi == 0 ? z0 : z1;
-                    edge(vc, m, lineCol, xx, y0, zz, xx, y1, zz, kLine);
+                    ribbon(vc, m, lineCol, xx, y0, zz, xx, y1, zz, kLine);
                 }
                 for (int yi = 0; yi < 2; yi++) {
                     float yy = yi == 0 ? y0 : y1;
-                    edge(vc, m, lineCol, xx, yy, z0, xx, yy, z1, kLine);
+                    ribbon(vc, m, lineCol, xx, yy, z0, xx, yy, z1, kLine);
                 }
             }
 
             if (tracer && tracers < MAX_TRACERS) {
                 tracers++;
-                float dist = (float) Math.sqrt(cx * cx + cy * cy + cz * cz);
-                ribbon(vc, m, lineCol, ox, oy, oz, cx, cy, cz, kLine * Math.max(0.5f, dist));
+                ribbon(vc, m, lineCol, ox, oy, oz, cx, cy, cz, kLine);
             }
         }
     }
 
-    /** จุดเดียวที่ผูกกับชื่อ layer ของ 1.21.11 (QUADS + POSITION_COLOR + โปร่งแสง) ถ้าชื่อไม่ตรงแก้ที่นี่ที่เดียว */
+    /**
+     * จุดเดียวที่ผูกกับ API ของ 1.21.11: layer แบบ QUADS + POSITION_COLOR + โปร่งแสง + ปิด Depth Test (ทะลุกำแพง)
+     * ถ้า Build ไม่ผ่านตรงนี้ ให้เปลี่ยนเนื้อหาทั้งเมธอดเป็น: return RenderLayers.debugQuads();
+     */
     private static RenderLayer quadLayer() {
-        return RenderLayers.debugQuads();
+        if (LAYER == null) {
+            try {
+                RenderPipeline pipe = RenderPipeline.builder(RenderPipelines.POSITION_COLOR_SNIPPET)
+                        .withLocation(Identifier.of("voidclient", "pipeline/block_esp"))
+                        .withVertexFormat(VertexFormats.POSITION_COLOR, VertexFormat.DrawMode.QUADS)
+                        .withCull(false)
+                        .withBlend(BlendFunction.TRANSLUCENT)
+                        .withDepthTestFunction(DepthTestFunction.NO_DEPTH_TEST)
+                        .withDepthWrite(false)
+                        .build();
+                LAYER = RenderLayer.of("voidclient_block_esp", RenderSetup.builder(pipe).build());
+            } catch (Throwable t) {
+                System.err.println("[VOID] BlockESP custom layer failed, falling back to debugQuads: " + t);
+                LAYER = RenderLayers.debugQuads();
+            }
+        }
+        return LAYER;
     }
 
     private static int argb(int rgb, float a) {
@@ -581,27 +623,27 @@ public final class BlockESP extends Module {
         vert(vc, m, col, dx, dy, dz);
     }
 
-    /** เส้นขอบ: half-width = kLine * ระยะจากกล้องถึงกึ่งกลางเส้น (ได้ความหนาเป็นพิกเซลคงที่) */
-    private static void edge(VertexConsumer vc, Matrix4f m, int col,
-                             float ax, float ay, float az, float bx, float by, float bz, float kLine) {
-        float mx = (ax + bx) * 0.5f, my = (ay + by) * 0.5f, mz = (az + bz) * 0.5f;
-        float md = (float) Math.sqrt(mx * mx + my * my + mz * mz);
-        ribbon(vc, m, col, ax, ay, az, bx, by, bz, kLine * Math.max(0.5f, md));
-    }
-
-    /** เส้นหนา hw*2 หันเข้าหากล้อง (กล้องอยู่ที่ origin ในพิกัดนี้) */
+    /**
+     * เส้นหันเข้าหากล้อง (กล้องอยู่ที่ origin ในพิกัดนี้)
+     * ความกว้างครึ่งเส้น = k * ระยะจากกล้องถึงปลายนั้นๆ => หนาเท่ากันกี่พิกเซลตลอดเส้น
+     * (เส้นยาวอย่าง Tracer จึงไม่หนาตอนใกล้ตัว)
+     */
     private static void ribbon(VertexConsumer vc, Matrix4f m, int col,
-                               float ax, float ay, float az, float bx, float by, float bz, float hw) {
+                               float ax, float ay, float az, float bx, float by, float bz, float k) {
         float dx = bx - ax, dy = by - ay, dz = bz - az;
         float mx = (ax + bx) * 0.5f, my = (ay + by) * 0.5f, mz = (az + bz) * 0.5f;
         float sx = dy * mz - dz * my, sy = dz * mx - dx * mz, sz = dx * my - dy * mx; // d x mid
         float len = (float) Math.sqrt(sx * sx + sy * sy + sz * sz);
-        if (len < 1e-5f) return;
-        float k = hw / len;
-        sx *= k; sy *= k; sz *= k;
-        vert(vc, m, col, ax + sx, ay + sy, az + sz);
-        vert(vc, m, col, ax - sx, ay - sy, az - sz);
-        vert(vc, m, col, bx - sx, by - sy, bz - sz);
-        vert(vc, m, col, bx + sx, by + sy, bz + sz);
+        if (len < 1e-6f) return;
+        float inv = 1f / len;
+        sx *= inv; sy *= inv; sz *= inv;
+
+        float wa = k * Math.max(0.3f, (float) Math.sqrt(ax * ax + ay * ay + az * az));
+        float wb = k * Math.max(0.3f, (float) Math.sqrt(bx * bx + by * by + bz * bz));
+
+        vert(vc, m, col, ax + sx * wa, ay + sy * wa, az + sz * wa);
+        vert(vc, m, col, ax - sx * wa, ay - sy * wa, az - sz * wa);
+        vert(vc, m, col, bx - sx * wb, by - sy * wb, bz - sz * wb);
+        vert(vc, m, col, bx + sx * wb, by + sy * wb, bz + sz * wb);
     }
 }
