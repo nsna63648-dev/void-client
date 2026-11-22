@@ -9,6 +9,7 @@ import net.minecraft.client.gui.screen.Screen;
 import net.minecraft.client.gui.screen.world.SelectWorldScreen;
 import net.minecraft.client.input.CharInput;
 import net.minecraft.client.input.KeyInput;
+import net.minecraft.item.ItemStack;
 import net.minecraft.text.Text;
 import net.minecraft.util.Util;
 import org.lwjgl.glfw.GLFW;
@@ -17,6 +18,7 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.function.Consumer;
 
@@ -44,6 +46,7 @@ public class VoidScreen extends Screen {
     private String blockViewQuery = null;
     private boolean blockViewDirty = true;
     private boolean onlySelected = false;
+    private boolean iconErrLogged;
 
     // ---- scrolling (smooth) ----
     private float scroll, scrollTarget, lastMaxScroll;
@@ -122,6 +125,25 @@ public class VoidScreen extends Screen {
             m.translate((float) X(dx), (float) Y(dy));
             m.scale(sc, sc);
             c.drawText(textRenderer, s, 0, 0, Theme.argb(a * cur, rgb), false);
+        } finally {
+            m.popMatrix();
+        }
+    }
+
+    /**
+     * วาดไอคอนไอเทมของบล็อก (16x16 px ที่สเกล s) ที่ตำแหน่งหน้าจอ px,py
+     * stack เป็น null ได้ (บล็อกที่ไม่มีไอเทม) และถ้า render พลาดจะไม่ทำให้เกมเด้ง
+     */
+    private void drawBlockIcon(DrawContext c, ItemStack stack, int px, int py, float s) {
+        if (stack == null || stack.isEmpty() || cur < 0.05f) return;
+        var m = c.getMatrices();
+        m.pushMatrix();
+        try {
+            m.translate((float) px, (float) py);
+            m.scale(s, s);
+            c.drawItem(stack, 0, 0);
+        } catch (Throwable t) {
+            if (!iconErrLogged) { iconErrLogged = true; System.err.println("[VOID] block icon render error: " + t); }
         } finally {
             m.popMatrix();
         }
@@ -539,19 +561,41 @@ public class VoidScreen extends Screen {
     }
 
     // =====================================================================
-    //  BlockESP page (block picker + color/range/tracer)
+    //  BlockESP page (block picker + color/range/width/tracer)
     // =====================================================================
 
-    /** Cached, filtered block list. Rebuilt only when the query / selection filter changes. */
+    /**
+     * Smart search: case-insensitive, ค้นจากชื่อแสดงผล + ID (เช่น "log" -> minecraft:oak_log),
+     * พิมพ์หลายคำได้ (ต้องตรงทุกคำ) และ ':' / '_' ถูกมองเป็นช่องว่าง
+     * ผลลัพธ์ที่ขึ้นต้นด้วยคำค้น -> ขึ้นก่อน, ตรงต้นคำกลางประโยค -> ถัดมา, ที่เหลือ -> ท้ายสุด
+     * Cached: rebuild เฉพาะเมื่อ query / ตัวกรอง Selected เปลี่ยน
+     */
     private List<BlockESP.BlockInfo> blockView(BlockESP esp) {
         if (blockViewDirty || !search.equals(blockViewQuery)) {
-            String q = search.toLowerCase().trim();
-            List<BlockESP.BlockInfo> out = new ArrayList<>();
+            String q = search.toLowerCase(Locale.ROOT).replace(':', ' ').replace('_', ' ').trim();
+            String[] tokens = q.isEmpty() ? new String[0] : q.split("\\s+");
+            List<BlockESP.BlockInfo> s0 = new ArrayList<>(), s1 = new ArrayList<>(), s2 = new ArrayList<>();
+
             for (BlockESP.BlockInfo b : BlockESP.catalog()) {
                 if (onlySelected && !esp.has(b.id())) continue;
-                if (!q.isEmpty() && !b.key().contains(q)) continue;
-                out.add(b);
+                if (tokens.length == 0) { s0.add(b); continue; }
+
+                boolean all = true;
+                for (String t : tokens) {
+                    if (!b.key().contains(t)) { all = false; break; }
+                }
+                if (!all) continue;
+
+                String first = tokens[0];
+                if (b.lname().startsWith(first) || b.path().startsWith(first)) s0.add(b);
+                else if (b.lname().contains(" " + first) || b.path().contains(" " + first)) s1.add(b);
+                else s2.add(b);
             }
+
+            List<BlockESP.BlockInfo> out = new ArrayList<>(s0.size() + s1.size() + s2.size());
+            out.addAll(s0);
+            out.addAll(s1);
+            out.addAll(s2);
             blockView = out;
             blockViewQuery = search;
             blockViewDirty = false;
@@ -576,13 +620,14 @@ public class VoidScreen extends Screen {
             scroll = scrollTarget = 0; search = ""; searchFocus = false;
         });
 
-        // ---- sliders: range + color + alpha ----
-        float sx = 718, sw = 110, step = 124;
+        // ---- sliders: range + color + alpha + line width (6 อัน) ----
+        float sx = 718, sw = 92, step = 104;
         slider(c, sx,            356, sx + sw,            "Range", esp.val("range", 64f), 8f, 128f, v -> esp.set("range", v));
         slider(c, sx + step,     356, sx + step + sw,     "Red",   esp.val("r", 0.70f), 0f, 1f, v -> esp.set("r", v));
         slider(c, sx + step * 2, 356, sx + step * 2 + sw, "Green", esp.val("g", 0.30f), 0f, 1f, v -> esp.set("g", v));
         slider(c, sx + step * 3, 356, sx + step * 3 + sw, "Blue",  esp.val("b", 1.00f), 0f, 1f, v -> esp.set("b", v));
         slider(c, sx + step * 4, 356, sx + step * 4 + sw, "Alpha", esp.val("a", 0.25f), 0f, 1f, v -> esp.set("a", v));
+        slider(c, sx + step * 5, 356, sx + step * 5 + sw, "Width", esp.val("lw", 2f), 1f, 5f, v -> esp.set("lw", v));
 
         // color preview
         int rgb = (Math.round(clamp01(esp.val("r", 0.70f)) * 255) << 16)
@@ -591,15 +636,18 @@ public class VoidScreen extends Screen {
         txt(c, "Color", 1338, 356, 13, 0xFFFFFF, 0.95f);
         Theme.rrect(c, X(1338), Y(378), X(1390), Y(392), radius(5, 2), Theme.argb(cur, rgb));
 
+        // ---- block list data (smart search) ----
+        List<BlockESP.BlockInfo> list = blockView(esp);
+
         // ---- info row ----
-        txt(c, "Selected: " + esp.selectedCount() + " blocks   |   click a block to add / remove", 718, 406, 12, Theme.MUTED, 1f);
+        txt(c, "Selected: " + esp.selectedCount() + " | Found: " + list.size() + " | click to add/remove",
+                718, 406, 12, Theme.MUTED, 1f);
         btn(c, 1130, 400, 1280, 422, onlySelected ? "Show: Selected" : "Show: All", 10, onlySelected, mx, my,
                 () -> { onlySelected = !onlySelected; blockViewDirty = true; scroll = scrollTarget = 0; });
         btn(c, 1290, 400, 1390, 422, "Clear all", 10, false, mx, my,
                 () -> { esp.clearBlocks(); blockViewDirty = true; });
 
         // ---- block list (2 columns, scrollable, only visible rows are drawn) ----
-        List<BlockESP.BlockInfo> list = blockView(esp);
         final float gridX = 716, gridY = 432, gridW = 666, viewBottom = 800, gap = 8, rh = 26, rg = 6;
         final float cw = (gridW - gap) / 2f;
         int rows = (int) Math.ceil(list.size() / 2.0);
@@ -611,6 +659,10 @@ public class VoidScreen extends Screen {
         scroll += (scrollTarget - scroll) * scrollK;
         if (Math.abs(scrollTarget - scroll) < 0.2f) scroll = scrollTarget;
         scroll = Math.max(0, Math.min(maxScroll, scroll));
+
+        // ขนาดไอคอน: 16px ปกติ ย่อลงถ้า UI เล็ก (ให้พอดีความสูงแถว)
+        final float iconS = Math.max(0.5f, Math.min(1f, (rh * k - 4f) / 16f));
+        final float iconDesign = 16f * iconS / k; // ความกว้างไอคอนในหน่วยของ layout
 
         int clipTop = Y(gridY), clipBottom = Y(viewBottom);
         c.enableScissor(X(710), clipTop, X(1390), clipBottom);
@@ -634,13 +686,20 @@ public class VoidScreen extends Screen {
                         lerpRgb(lerpRgb(Theme.BORDER, Theme.PURPLE, hc), Theme.PURPLE_LIGHT, on), 0.55f + 0.40f * strong,
                         lerpRgb(0x1C1C26, 0x2B1F4D, on), lerpRgb(0x12121A, 0x180F30, on), 0.95f);
 
+                // ไอคอนบล็อก (เว้นที่ไว้เสมอ แม้บล็อกไม่มีไอเทม เพื่อให้ชื่อเรียงตรงกัน)
+                int rowTop = Y(y1), rowBot = Y(y2);
+                int iconPx = X(x1 + 7);
+                int iconPy = rowTop + Math.round((rowBot - rowTop - 16f * iconS) / 2f);
+                drawBlockIcon(c, bi.stack(), iconPx, iconPy, iconS);
+
+                float textX = x1 + 7 + iconDesign + 6;
                 String tag = sel ? "ADDED" : "+ ADD";
                 float tagW = tw(tag, 10);
                 String nm = bi.name();
                 boolean cut = false;
-                while (nm.length() > 3 && tw(nm, 12) > cw - tagW - 26) { nm = nm.substring(0, nm.length() - 1); cut = true; }
+                while (nm.length() > 3 && tw(nm, 12) > (x2 - 9 - tagW - 6) - textX) { nm = nm.substring(0, nm.length() - 1); cut = true; }
                 if (cut) nm += "..";
-                txt(c, nm, x1 + 9, y1 + (rh - 12) / 2f, 12, lerpRgb(0xD0D0DC, 0xFFFFFF, strong), 1f);
+                txt(c, nm, textX, y1 + (rh - 12) / 2f, 12, lerpRgb(0xD0D0DC, 0xFFFFFF, strong), 1f);
                 txt(c, tag, x2 - tagW - 9, y1 + (rh - 10) / 2f, 10, sel ? Theme.PURPLE_LIGHT : Theme.MUTED, 1f);
 
                 addHit(X(x1), Y(y1), X(x2), Y(y2), () -> { esp.toggleBlock(bi.id()); blockViewDirty = true; });
