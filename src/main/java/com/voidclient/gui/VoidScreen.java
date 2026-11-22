@@ -561,41 +561,53 @@ public class VoidScreen extends Screen {
     }
 
     // =====================================================================
-    //  BlockESP page (block picker + color/range/width/tracer)
+    //  BlockESP page (block picker + color/range/width/tracer/auto color)
     // =====================================================================
 
     /**
      * Smart search: case-insensitive, ค้นจากชื่อแสดงผล + ID (เช่น "log" -> minecraft:oak_log),
      * พิมพ์หลายคำได้ (ต้องตรงทุกคำ) และ ':' / '_' ถูกมองเป็นช่องว่าง
-     * ผลลัพธ์ที่ขึ้นต้นด้วยคำค้น -> ขึ้นก่อน, ตรงต้นคำกลางประโยค -> ถัดมา, ที่เหลือ -> ท้ายสุด
+     * จัดอันดับ: ตรงทั้งคำ -> ขึ้นก่อน, ตรงต้นคำ -> ถัดมา, ตรงบางส่วน -> ท้ายสุด
      * Cached: rebuild เฉพาะเมื่อ query / ตัวกรอง Selected เปลี่ยน
      */
     private List<BlockESP.BlockInfo> blockView(BlockESP esp) {
         if (blockViewDirty || !search.equals(blockViewQuery)) {
             String q = search.toLowerCase(Locale.ROOT).replace(':', ' ').replace('_', ' ').trim();
             String[] tokens = q.isEmpty() ? new String[0] : q.split("\\s+");
-            List<BlockESP.BlockInfo> s0 = new ArrayList<>(), s1 = new ArrayList<>(), s2 = new ArrayList<>();
+            List<BlockESP.BlockInfo> out = new ArrayList<>();
 
-            for (BlockESP.BlockInfo b : BlockESP.catalog()) {
-                if (onlySelected && !esp.has(b.id())) continue;
-                if (tokens.length == 0) { s0.add(b); continue; }
-
-                boolean all = true;
-                for (String t : tokens) {
-                    if (!b.key().contains(t)) { all = false; break; }
+            if (tokens.length == 0) {
+                for (BlockESP.BlockInfo b : BlockESP.catalog()) {
+                    if (onlySelected && !esp.has(b.id())) continue;
+                    out.add(b);
                 }
-                if (!all) continue;
+            } else {
+                String[] exact = new String[tokens.length];
+                String[] prefix = new String[tokens.length];
+                for (int i = 0; i < tokens.length; i++) {
+                    exact[i] = " " + tokens[i] + " ";
+                    prefix[i] = " " + tokens[i];
+                }
+                int nb = tokens.length * 2 + 1;
+                List<List<BlockESP.BlockInfo>> buckets = new ArrayList<>(nb);
+                for (int i = 0; i < nb; i++) buckets.add(new ArrayList<>());
 
-                String first = tokens[0];
-                if (b.lname().startsWith(first) || b.path().startsWith(first)) s0.add(b);
-                else if (b.lname().contains(" " + first) || b.path().contains(" " + first)) s1.add(b);
-                else s2.add(b);
+                for (BlockESP.BlockInfo b : BlockESP.catalog()) {
+                    if (onlySelected && !esp.has(b.id())) continue;
+                    String key = b.key();
+                    int score = 0;
+                    boolean ok = true;
+                    for (int i = 0; i < tokens.length; i++) {
+                        if (key.contains(exact[i])) { /* +0 */ }
+                        else if (key.contains(prefix[i])) score += 1;
+                        else if (key.contains(tokens[i])) score += 2;
+                        else { ok = false; break; }
+                    }
+                    if (ok) buckets.get(score).add(b);
+                }
+                for (List<BlockESP.BlockInfo> bk : buckets) out.addAll(bk);
             }
 
-            List<BlockESP.BlockInfo> out = new ArrayList<>(s0.size() + s1.size() + s2.size());
-            out.addAll(s0);
-            out.addAll(s1);
-            out.addAll(s2);
             blockView = out;
             blockViewQuery = search;
             blockViewDirty = false;
@@ -611,10 +623,13 @@ public class VoidScreen extends Screen {
 
         final boolean tr = esp.tracerOn();
         final boolean en = esp.enabled();
-        btn(c, 1020, 322, 1124, 346, "Tracer: " + (tr ? "ON" : "OFF"), 11, tr, mx, my,
+        final boolean au = esp.autoColorOn();
+        btn(c, 830, 322, 930, 346, "Tracer: " + (tr ? "ON" : "OFF"), 11, tr, mx, my,
                 () -> { esp.set("tracer", tr ? 0f : 1f); ModuleManager.requestSave(); });
-        btn(c, 1130, 322, 1234, 346, "ESP: " + (en ? "ON" : "OFF"), 11, en, mx, my,
+        btn(c, 936, 322, 1030, 346, "ESP: " + (en ? "ON" : "OFF"), 11, en, mx, my,
                 () -> { esp.setEnabled(!esp.enabled()); ModuleManager.requestSave(); });
+        btn(c, 1036, 322, 1176, 346, "Auto Color: " + (au ? "ON" : "OFF"), 11, au, mx, my,
+                () -> { esp.set("auto", au ? 0f : 1f); ModuleManager.requestSave(); });
         btn(c, 1290, 322, 1390, 346, "< Back", 11, false, mx, my, () -> {
             nav = Nav.ALL_MODS; filterCat = Category.VISUAL; pageAt = System.currentTimeMillis();
             scroll = scrollTarget = 0; search = ""; searchFocus = false;
@@ -627,14 +642,15 @@ public class VoidScreen extends Screen {
         slider(c, sx + step * 2, 356, sx + step * 2 + sw, "Green", esp.val("g", 0.30f), 0f, 1f, v -> esp.set("g", v));
         slider(c, sx + step * 3, 356, sx + step * 3 + sw, "Blue",  esp.val("b", 1.00f), 0f, 1f, v -> esp.set("b", v));
         slider(c, sx + step * 4, 356, sx + step * 4 + sw, "Alpha", esp.val("a", 0.25f), 0f, 1f, v -> esp.set("a", v));
-        slider(c, sx + step * 5, 356, sx + step * 5 + sw, "Width", esp.val("lw", 2f), 1f, 5f, v -> esp.set("lw", v));
+        slider(c, sx + step * 5, 356, sx + step * 5 + sw, "Width", esp.val("lw", 1.5f), 0.5f, 5f, v -> esp.set("lw", v));
 
-        // color preview
+        // color preview (Auto = สีแยกตามบล็อก ใช้ R/G/B ตอนปิด Auto)
         int rgb = (Math.round(clamp01(esp.val("r", 0.70f)) * 255) << 16)
                 | (Math.round(clamp01(esp.val("g", 0.30f)) * 255) << 8)
                 | Math.round(clamp01(esp.val("b", 1.00f)) * 255);
         txt(c, "Color", 1338, 356, 13, 0xFFFFFF, 0.95f);
-        Theme.rrect(c, X(1338), Y(378), X(1390), Y(392), radius(5, 2), Theme.argb(cur, rgb));
+        Theme.rrect(c, X(1338), Y(378), X(1390), Y(392), radius(5, 2), Theme.argb(au ? 0.35f * cur : cur, rgb));
+        if (au) txt(c, "Auto", 1364 - tw("Auto", 10) / 2f, 379, 10, 0xFFFFFF, 1f);
 
         // ---- block list data (smart search) ----
         List<BlockESP.BlockInfo> list = blockView(esp);
